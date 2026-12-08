@@ -13,6 +13,7 @@
 #   limitations under the License.
 import warnings
 
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -28,7 +29,10 @@ from pymc_marketing.clv import (
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
 )
-from pymc_marketing.clv.plotting import _plot_expected_purchases_ecdf
+from pymc_marketing.clv.plotting import (
+    _cumulative_transactions_posterior,
+    _plot_expected_purchases_ecdf,
+)
 
 
 class MockModel:
@@ -69,6 +73,24 @@ class MockModel:
 @pytest.fixture
 def mock_model(test_summary_data) -> MockModel:
     return MockModel(test_summary_data)
+
+
+class NoisyMockModel(MockModel):
+    """New-customer curve that grows with ``t`` and varies across draws."""
+
+    def expected_purchases_new_customer(self, data: pd.DataFrame) -> xr.DataArray:
+        scale = np.random.default_rng(0).gamma(2.0, 1.0, size=(4, 10))
+        t = np.asarray(data["t"], dtype=float)
+        return xr.DataArray(
+            np.sqrt(t)[:, None, None] * scale[None],
+            coords={"customer_id": data["customer_id"]},
+            dims=["customer_id", "chain", "draw"],
+        )
+
+
+@pytest.fixture
+def noisy_model(test_summary_data) -> NoisyMockModel:
+    return NoisyMockModel(test_summary_data)
 
 
 @pytest.mark.parametrize(
@@ -163,8 +185,9 @@ def test_plot_probability_alive_matrix_with_ax(mock_model) -> None:
     "plot_cumulative, set_index_date, subplot",
     [(True, False, None), (False, True, plt.subplot())],
 )
+@pytest.mark.parametrize("hdi_prob", [None, 0.94])
 def test_plot_expected_purchases_over_time(
-    mock_model, cdnow_trans, plot_cumulative, set_index_date, subplot
+    mock_model, cdnow_trans, plot_cumulative, set_index_date, subplot, hdi_prob
 ) -> None:
     ax = plot_expected_purchases_over_time(
         model=mock_model,
@@ -173,15 +196,125 @@ def test_plot_expected_purchases_over_time(
         datetime_col="date",
         plot_cumulative=plot_cumulative,
         set_index_date=set_index_date,
+        hdi_prob=hdi_prob,
         t=10,
         t_start_eval=8,
         ax=subplot,
     )
 
     assert isinstance(ax, plt.Axes)
+    # the parametrized Axes is shared between runs, so check for artists rather than count them
+    assert {"actual", "predicted"} <= {line.get_label() for line in ax.lines}
+    if hdi_prob is not None:
+        assert any(f"{hdi_prob:.0%} HDI" in band.get_label() for band in ax.collections)
 
     # clear any existing pyplot figures
     plt.clf()
+
+
+def test_cumulative_transactions_posterior_mean_is_convolution_of_mean(
+    noisy_model, cdnow_trans
+) -> None:
+    t, step = 21, 7
+    actual, predicted, index = _cumulative_transactions_posterior(
+        noisy_model, cdnow_trans, "id", "date", t=t, granularity="day", time_unit="week"
+    )
+
+    # The pre-band computation: convolve the posterior-mean curve with new customers.
+    horizons = np.arange(1, t + 1) / step
+    curve = (
+        noisy_model.expected_purchases_new_customer(
+            pd.DataFrame({"customer_id": horizons, "t": horizons})
+        )
+        .mean(("chain", "draw"))
+        .to_numpy()
+    )
+    first = cdnow_trans.groupby("id")["date"].min()
+    new_customers = np.bincount((first - first.min()).dt.days)[:t]
+    expected = np.convolve(new_customers, curve)[:t][step - 1 :: step]
+
+    assert predicted.dims == ("chain", "draw", "period")
+    assert predicted.shape == (4, 10, t // step) == (4, 10, len(actual))
+    assert list(index) == [0, 1, 2]
+    np.testing.assert_allclose(
+        predicted.mean(("chain", "draw")).to_numpy(), expected, rtol=1e-12
+    )
+    # the posterior is kept, not collapsed
+    assert float(predicted.std(("chain", "draw")).min()) > 0
+
+
+def test_plot_expected_purchases_over_time_has_no_band_by_default(
+    noisy_model, cdnow_trans
+) -> None:
+    _, fresh = plt.subplots()
+
+    ax = plot_expected_purchases_over_time(
+        model=noisy_model,
+        purchase_history=cdnow_trans,
+        customer_id_col="id",
+        datetime_col="date",
+        t=10,
+        ax=fresh,
+    )
+
+    assert len(ax.collections) == 0
+    assert [line.get_label() for line in ax.lines] == ["actual", "predicted"]
+
+    plt.close("all")
+
+
+@pytest.mark.parametrize("plot_cumulative", [True, False])
+def test_plot_expected_purchases_over_time_hdi_brackets_the_mean(
+    noisy_model, cdnow_trans, plot_cumulative
+) -> None:
+    _, fresh = plt.subplots()
+
+    ax = plot_expected_purchases_over_time(
+        model=noisy_model,
+        purchase_history=cdnow_trans,
+        customer_id_col="id",
+        datetime_col="date",
+        plot_cumulative=plot_cumulative,
+        hdi_prob=0.94,
+        t=10,
+        ax=fresh,
+    )
+
+    x, predicted = ax.lines[1].get_xdata(), ax.lines[1].get_ydata()
+    vertices = np.concatenate([path.vertices for path in ax.collections[0].get_paths()])
+    observed = ~np.isnan(predicted)
+
+    assert observed.sum() == (10 if plot_cumulative else 9)
+    for xi, yi in zip(x[observed], predicted[observed], strict=True):
+        edge = vertices[vertices[:, 0] == xi, 1]
+        assert edge.min() < yi < edge.max()
+
+    plt.close("all")
+
+
+def test_plot_expected_purchases_over_time_stacked_hdi(noisy_model, cdnow_trans):
+    _, fresh = plt.subplots()
+
+    ax = plot_expected_purchases_over_time(
+        model=noisy_model,
+        purchase_history=cdnow_trans,
+        customer_id_col="id",
+        datetime_col="date",
+        hdi_prob=[0.8, 0.94],
+        t=10,
+        ax=fresh,
+    )
+
+    bands = [band.get_label() for band in ax.collections]
+
+    # widest first, so overlapping fills leave the narrower interval more opaque
+    assert bands == ["predicted (94% HDI)", "predicted (80% HDI)"]
+    # the band belongs to the predicted line, so it must not borrow the actual line's colour
+    predicted_color = mcolors.to_hex(ax.lines[1].get_color())
+    for band in ax.collections:
+        assert mcolors.to_hex(band.get_facecolor()[0][:3]) == predicted_color
+
+    plt.close("all")
 
 
 def test_plot_expected_purchases_ppc_exceptions(fitted_model):

@@ -17,6 +17,7 @@ import warnings
 from collections.abc import Sequence
 from typing import Literal
 
+import arviz as az
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 import narwhals.stable.v2 as nw
@@ -24,6 +25,7 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import seaborn as sns
+import xarray
 from arviz_stats.ecdf_utils import (
     compute_ecdf,
     get_pointwise_confidence_band,
@@ -740,7 +742,7 @@ def _period_freq(spec: TimeSpec) -> str:
     return _PERIOD_ALIASES[spec.unit]
 
 
-def _expected_cumulative_transactions(
+def _cumulative_transactions_posterior(
     model: BetaGeoModel | ParetoNBDModel,
     transactions: IntoFrame,
     customer_id_col: str,
@@ -750,7 +752,7 @@ def _expected_cumulative_transactions(
     time_unit: str = "day",
     week_start: str | None = None,
     set_index_date: bool = False,
-) -> pd.DataFrame:
+) -> tuple[np.ndarray, xarray.DataArray, pd.Index | range]:
     """
     Aggregate actual and expected cumulative transactions over time for a fitted ``BetaGeoModel`` or ``ParetoNBDModel``.
 
@@ -791,9 +793,16 @@ def _expected_cumulative_transactions(
 
     Returns
     -------
-    pandas.DataFrame
-        Dataframe containing columns for actual and predicted values, one row per
-        ``time_unit``.
+    actual : numpy.ndarray
+        Observed cumulative repeat transactions, one value per ``time_unit``.
+    predicted : xarray.DataArray
+        Expected cumulative repeat transactions with dims ``("chain", "draw",
+        "period")``, so callers can summarise the posterior. Its mean over
+        ``chain`` and ``draw`` is the convolution of the posterior mean curve,
+        since the convolution is linear.
+    index : pandas.PeriodIndex or range
+        Label of each ``period``: period numbers, or calendar periods when
+        *set_index_date* is True.
 
     References
     ----------
@@ -846,17 +855,25 @@ def _expected_cumulative_transactions(
     # model's unit. The id column only labels the rows.
     # TODO: This does not currently support a covariate model
     horizons = np.arange(1, t + 1) / step
-    expected = (
-        model.expected_purchases_new_customer(
-            pd.DataFrame({Col.CUSTOMER_ID: horizons, Col.NEW_CUSTOMER_T: horizons})
-        )
-        .mean(dim=("chain", "draw"))
-        .to_numpy()
+    expected = model.expected_purchases_new_customer(
+        pd.DataFrame({Col.CUSTOMER_ID: horizons, Col.NEW_CUSTOMER_T: horizons})
+    ).transpose("chain", "draw", ...)
+    # At each reported period ``i``, every earlier cohort adds its size times the
+    # expected purchases of a customer of its age: ``sum over j <= i of
+    # new[i - j] * expected[j]``, the convolution of the two, done per draw.
+    reported = np.arange(step - 1, t, step)
+    lag = reported[:, None] - np.arange(t)[None, :]
+    weights = np.where(lag >= 0, new_customers[np.clip(lag, 0, None)], 0.0)
+    predicted = xarray.DataArray(
+        expected.to_numpy() @ weights.T,
+        dims=("chain", "draw", "period"),
+        coords={
+            "chain": expected["chain"],
+            "draw": expected["draw"],
+            "period": np.arange(len(reported)),
+        },
     )
-    # At each period, every earlier cohort adds its size times the expected
-    # purchases of a customer of its age.
-    predicted = np.convolve(new_customers[:t], expected)[:t]
-    actual = np.cumsum(repeat_purchases[:t])
+    actual = np.cumsum(repeat_purchases[:t])[reported]
 
     # One row per time unit: the last period of each.
     index: pd.Index | range = range(t // step)
@@ -866,8 +883,38 @@ def _expected_cumulative_transactions(
             periods=t,
             freq=_period_freq(spec),
         )[step - 1 :: step]
+    return actual, predicted, index
+
+
+def _expected_cumulative_transactions(
+    model: BetaGeoModel | ParetoNBDModel,
+    transactions: IntoFrame,
+    customer_id_col: str,
+    datetime_col: str,
+    t: int,
+    granularity: str | None = None,
+    time_unit: str = "day",
+    week_start: str | None = None,
+    set_index_date: bool = False,
+) -> pd.DataFrame:
+    """Aggregate actual and expected cumulative transactions; ``predicted`` is the posterior mean.
+
+    See :func:`_cumulative_transactions_posterior` for the parameters; this returns its
+    result as a DataFrame with one row per ``time_unit``.
+    """
+    actual, predicted, index = _cumulative_transactions_posterior(
+        model,
+        transactions,
+        customer_id_col,
+        datetime_col,
+        t,
+        granularity=granularity,
+        time_unit=time_unit,
+        week_start=week_start,
+        set_index_date=set_index_date,
+    )
     return pd.DataFrame(
-        {"actual": actual[step - 1 :: step], "predicted": predicted[step - 1 :: step]},
+        {"actual": actual, "predicted": predicted.mean(("chain", "draw")).to_numpy()},
         index=index,
     )
 
@@ -881,6 +928,7 @@ def plot_expected_purchases_over_time(
     plot_cumulative: bool = True,
     t_start_eval: int | None = None,
     *,
+    hdi_prob: float | Sequence[float] | None = None,
     granularity: str | None = None,
     time_unit: str = "day",
     week_start: str | None = None,
@@ -921,6 +969,10 @@ def plot_expected_purchases_over_time(
     t_start_eval : int, optional
         If testing model on unobserved data, specify number of time units in training data to add an indicator for
         the start of the testing period.
+    hdi_prob : float or sequence of float, optional
+        Probability mass of a highest density interval to shade around the predicted line, for example ``0.94``.
+        Pass a sequence such as ``[0.5, 0.94]`` to nest several bands, which are drawn widest first so the narrower
+        ones read as more opaque. Defaults to *None*, which plots the posterior mean alone.
     granularity : string, optional
         Calendar period in which a customer's purchases count as one transaction:
         ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the period
@@ -945,7 +997,7 @@ def plot_expected_purchases_over_time(
     ax : matplotlib.Axes, optional
         A matplotlib Axes instance. Creates new axes instance by default.
     kwargs
-        Additional arguments to pass into the pandas.DataFrame.plot command.
+        Additional arguments to pass into the matplotlib.Axes.plot command.
 
     Returns
     -------
@@ -960,7 +1012,7 @@ def plot_expected_purchases_over_time(
     if ax is None:
         ax = plt.subplot(111)
 
-    df_cum_purchases = _expected_cumulative_transactions(
+    actual, predicted, index = _cumulative_transactions_posterior(
         model=model,
         transactions=purchase_history,
         customer_id_col=customer_id_col,
@@ -973,24 +1025,48 @@ def plot_expected_purchases_over_time(
     )
 
     if not plot_cumulative:
-        df_cum_purchases = df_cum_purchases.diff()
+        # A leading gap keeps the incremental plot on the same x-axis as the cumulative one.
+        actual = np.diff(actual, prepend=np.nan)
+        predicted = predicted.diff("period").reindex(period=predicted["period"])
         if title is None:
             title = "Tracking Incremental Transactions"
     else:
         if title is None:
             title = "Tracking Cumulative Transactions"
 
-    # TODO: After utility func supports xarrays, refactor this for matplotlib API.
-    ax = df_cum_purchases.plot(ax=ax, title=title, **kwargs)
+    # matplotlib has no Period converter, so calendar periods are drawn at their start.
+    x = index.to_timestamp() if isinstance(index, pd.PeriodIndex) else np.asarray(index)
+
+    ax.plot(x, actual, label="actual", **kwargs)
+    (predicted_line,) = ax.plot(
+        x, predicted.mean(("chain", "draw")).to_numpy(), label="predicted", **kwargs
+    )
+
+    if hdi_prob is not None:
+        probs = [hdi_prob] if isinstance(hdi_prob, float | int) else list(hdi_prob)
+        # Widest first, so that overlapping fills leave the narrower intervals more opaque.
+        for prob in sorted(probs, reverse=True):
+            # Taken on the differenced draws when incremental: differencing the cumulative
+            # bounds would not give an interval on the incremental quantity.
+            hdi = az.hdi(predicted, prob=prob, dim=("chain", "draw"))
+            ax.fill_between(
+                x,
+                hdi.sel(ci_bound="lower").to_numpy(),
+                hdi.sel(ci_bound="upper").to_numpy(),
+                # The next colour in the cycle would be the one `actual` uses.
+                color=predicted_line.get_color(),
+                alpha=0.25,
+                label=f"predicted ({prob:.0%} HDI)",
+            )
 
     if t_start_eval:
-        if set_index_date:
-            x_vline = df_cum_purchases.index[int(t_start_eval)]
-        else:
-            x_vline = t_start_eval
+        x_vline = x[int(t_start_eval)] if set_index_date else t_start_eval
         ax.axvline(x=x_vline, color="r", linestyle="--")
+
+    ax.set_title(title)
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
+    ax.legend()
     return ax
 
 
