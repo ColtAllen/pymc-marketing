@@ -23,18 +23,15 @@ from pymc_marketing.clv.models import (
     ShiftedBetaGeoModel,
 )
 from pymc_marketing.clv.plotting import (
+    plot_cohorts,
     plot_customer_exposure,
     plot_expected_purchases_over_time,
     plot_expected_purchases_ppc,
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
 )
-from pymc_marketing.clv.utils import (
-    customer_lifetime_value,
-    rfm_segments,
-    rfm_summary,
-    rfm_train_test_split,
-)
+from pymc_marketing.clv.rfm import rfm_segments, rfm_summary, rfm_train_test_split
+from pymc_marketing.clv.utils import customer_lifetime_value
 
 __all__ = (
     "BetaGeoBetaBinomModel",
@@ -45,6 +42,7 @@ __all__ = (
     "ParetoNBDModel",
     "ShiftedBetaGeoModel",
     "customer_lifetime_value",
+    "plot_cohorts",
     "plot_customer_exposure",
     "plot_expected_purchases_over_time",
     "plot_expected_purchases_ppc",

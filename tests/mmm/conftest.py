@@ -120,7 +120,7 @@ def monthly_mmm_data():
     """Create monthly-frequency (MS) MMM data for calendar-aware date math tests.
 
     Uses month-start frequency where months have variable lengths (28-31 days).
-    This exposes the _convert_frequency_to_timedelta bug that approximates
+    This exposes date math that approximates
     months as fixed 30-day periods.
 
     Returns dict with:
@@ -1049,6 +1049,27 @@ class SpendScaledPriorEffect(SpendPathEffect):
         spend = self._spend(mmm)
         beta = pmd.HalfNormal(f"{self.prefix}_beta", sigma=spend.std(dim="date"))
         return self._contribution(beta * spend)
+
+
+class PotentialTiedDemandEffect(SpendPathEffect):
+    """A variable tied to spend only through a ``pm.Potential``.
+
+    The Potential reads spend and ``demand``, but adds a term to the
+    log-probability: ``demand`` is not a function of spend, so no path from spend
+    to the target runs through it.
+    """
+
+    def create_effect(self, mmm):
+        """Add ``beta * demand``, with ``demand`` pulled towards spend."""
+        demand = pmd.Normal(f"{self.prefix}_demand", sigma=1.0, dims=("date",))
+        pm.Potential(
+            f"{self.prefix}_tie",
+            pm.logp(
+                pm.Normal.dist(mu=self._spend(mmm).values, sigma=0.1), demand.values
+            ).sum(),
+        )
+        beta = pmd.HalfNormal(f"{self.prefix}_beta", sigma=1.0)
+        return self._contribution(beta * demand)
 
 
 class MeasuredHubEffect(SpendPathEffect):
