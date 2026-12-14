@@ -15,28 +15,42 @@
 
 import warnings
 from collections.abc import Sequence
+from typing import Literal
 
 import matplotlib.pyplot as plt
+import matplotlib.ticker as mtick
+import narwhals.stable.v2 as nw
 import numpy as np
 import pandas as pd
 import pymc as pm
+import seaborn as sns
 from arviz_stats.ecdf_utils import (
     compute_ecdf,
     get_pointwise_confidence_band,
     simulate_confidence_bands,
 )
 from matplotlib.lines import Line2D
+from narwhals.stable.v2.typing import IntoFrame
 
 from pymc_marketing.clv import BetaGeoModel, ParetoNBDModel
-from pymc_marketing.clv.utils import _expected_cumulative_transactions
+from pymc_marketing.clv._narwhals_utils import (
+    TIME_UNIT_DAYS,
+    TempCol,
+    TimeSpec,
+    _collect_small,
+    _prepare_transactions,
+    _resolve_time_spec,
+)
 from pymc_marketing.names.clv import Col, Dim, Var
 
 __all__ = [
+    "plot_cohorts",
     "plot_customer_exposure",
     "plot_expected_purchases_over_time",
     "plot_expected_purchases_ppc",
     "plot_frequency_recency_matrix",
     "plot_probability_alive_matrix",
+    "plot_transaction_cohorts",
 ]
 
 # Predictive samples per observation below which the ECDF confidence band is too narrow, because
@@ -51,6 +65,19 @@ _MIN_PPC_RATIO = 20
 # linear in the draws while the coverage above saturates well before this: at 20k customers a ratio
 # of 1000 costs 646 MB and 171 s, against 38 MB and 9 s at 50, for no measurable gain.
 _REFERENCE_DRAWS = 100
+
+# Cell count above which per-cell annotations on a cohort heatmap become unreadable, so they
+# are suppressed unless the caller asks for them explicitly. A daily transaction log easily
+# produces hundreds of cohorts by hundreds of periods.
+_MAX_ANNOT_CELLS = 200
+# A digit is about 0.65 em wide in matplotlib's default font; labels fill 85% of a cell.
+_DIGIT_EMS = 0.65
+_LABEL_FILL = 0.85
+# Labels in large cells grow up to this multiple of the default font size.
+_MAX_LABEL_SCALE = 1.4
+# Labels slanted 30 degrees clear each other when the gap between neighbours, times
+# sin(30), covers a line of text: 2.4 font sizes. 3 leaves room between them.
+_SLANT_SPACING = 3.0
 
 
 def plot_customer_exposure(
@@ -172,6 +199,504 @@ def plot_customer_exposure(
     ax.legend(handles=legend_elements, loc="best")
 
     return ax
+
+
+def _count_customers(customers: nw.LazyFrame, keys: list[str]) -> pd.DataFrame:
+    """Count the customers sharing each combination of ``keys``, one row per combination.
+
+    Grouping before collecting keeps the result small however many customers there are.
+    """
+    counts = _collect_small(customers.group_by(*keys).agg(nw.len().alias("n")))
+    return pd.DataFrame({col: counts[col].to_numpy() for col in counts.columns})
+
+
+def _active_by_period(
+    data: IntoFrame,
+    customer_id_col: str,
+    datetime_col: str,
+    spec: TimeSpec,
+    show_pct: bool,
+) -> pd.DataFrame:
+    """Count each cohort's customers with a purchase in each period of ``spec``.
+
+    A customer's cohort is the period of their first transaction, so every customer is
+    active at age 0. Periods run from the cohort's first to the last period of the log,
+    and periods without a purchase count as zero. Returns one row per cohort and age.
+    """
+    frame, _ = _prepare_transactions(data, customer_id_col, datetime_col, None, spec)
+    active = (
+        frame.select(customer_id_col, TempCol.PERIOD)
+        .unique()
+        .with_columns(
+            nw.col(TempCol.PERIOD).min().over(customer_id_col).alias(TempCol.FIRST)
+        )
+    )
+    counts = _count_customers(active, [TempCol.FIRST, TempCol.PERIOD])
+
+    # Periods are day numbers; label them as the calendar periods they start.
+    freq = _period_freq(spec)
+    cohorts = pd.PeriodIndex(pd.to_datetime(counts[TempCol.FIRST], unit="D"), freq=freq)
+    periods = pd.PeriodIndex(
+        pd.to_datetime(counts[TempCol.PERIOD], unit="D"), freq=freq
+    )
+    wide = pd.Series(counts["n"].to_numpy(), index=[cohorts, periods]).unstack(
+        fill_value=0
+    )
+    wide = wide.reindex(
+        columns=pd.period_range(cohorts.min(), periods.max(), freq=freq), fill_value=0
+    )
+
+    table = wide.rename_axis(index=Col.COHORT, columns="period").stack().reset_index()
+    # Period ordinals of one frequency differ by the number of periods between them.
+    table["cohort_age"] = table["period"].array.asi8 - table[Col.COHORT].array.asi8
+    table = table[table["cohort_age"] >= 0].rename(columns={0: "value"})
+    if show_pct:
+        size = table.loc[table["cohort_age"] == 0].set_index(Col.COHORT)["value"]
+        size = table[Col.COHORT].map(size)
+        table["value"] = 100 * table["value"] / size
+    return table
+
+
+def _cohorts_from_summary(data: IntoFrame, cohort_col: str | None) -> pd.DataFrame:
+    """Count customers by cohort, *recency* and *T* from a summary DataFrame.
+
+    When no cohort column is available the acquisition cohort is recovered from *T*: a
+    larger *T* means an earlier acquisition.
+    """
+    frame = nw.from_native(data).lazy()
+    columns = frame.collect_schema().names()
+    missing = [col for col in (Col.RECENCY, Col.T) if col not in columns]
+    if missing:
+        raise ValueError(
+            f"Summary data must contain 'recency' and 'T' columns; missing {missing}. "
+            "For a raw transaction log, use plot_transaction_cohorts instead."
+        )
+
+    if cohort_col is None and Col.COHORT in columns:
+        cohort_col = Col.COHORT
+    if cohort_col is not None and cohort_col not in columns:
+        raise ValueError(f"'{cohort_col}' is not a column of the provided data.")
+
+    if cohort_col is not None:
+        customers = frame.select(
+            nw.col(cohort_col).alias(Col.COHORT), Col.RECENCY, Col.T
+        )
+        return _count_customers(customers, [Col.COHORT, Col.RECENCY, Col.T])
+
+    counts = _count_customers(frame, [Col.RECENCY, Col.T])
+    T = counts[Col.T].to_numpy().astype(float)
+    counts[Col.COHORT] = np.rint(T.max() - T).astype(np.int64)
+    if counts[Col.COHORT].nunique() == 1:
+        warnings.warn(
+            "All customers share the same 'T', so they collapse into a single cohort. "
+            "Supply 'cohort_col' to group customers explicitly.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return counts
+
+
+def _cohort_retention_table(customers: pd.DataFrame, show_pct: bool) -> pd.DataFrame:
+    """Count customers still active at each cohort age, one row per cohort and age.
+
+    Each row of *customers* stands for ``n`` customers.
+    """
+    frames = []
+
+    for label, group in customers.groupby(Col.COHORT, sort=True):
+        # Only ages that every member was observed through; past a member's own T,
+        # their lapse is unknown, not churn.
+        n_ages = int(np.floor(group[Col.T].min()))
+        if n_ages < 1:
+            continue
+        ages = np.arange(n_ages)
+        # A customer is retained at age ``a`` when their last observed activity falls
+        # strictly after it, which makes the resulting curve non-increasing in age.
+        n = group["n"].to_numpy()
+        surviving = n @ (group[Col.RECENCY].to_numpy()[:, None] > ages[None, :])
+        value = 100 * surviving / n.sum() if show_pct else surviving
+        frames.append(
+            pd.DataFrame({Col.COHORT: label, "cohort_age": ages, "value": value})
+        )
+
+    if not frames:
+        raise ValueError(
+            "No cohort has a full period of follow-up, so there is nothing to plot."
+        )
+
+    return pd.concat(frames, ignore_index=True)
+
+
+def _compact_count(value: float) -> str:
+    """Format a count in at most five characters, as 950, 9,999, 118k or 2.0M."""
+    if np.isnan(value):
+        return ""
+    # Each cut-off sits where rounding would carry, so 9,950,000 prints "10M", not
+    # "10.0M", and 999,500 prints "1.0M", not "1000k".
+    size = abs(value)
+    if size >= 9_950_000:
+        return f"{value / 1e6:.0f}M"
+    if size >= 999_500:
+        return f"{value / 1e6:.1f}M"
+    if size >= 9_999.5:
+        return f"{value / 1e3:.0f}k"
+    return f"{value:,.0f}"
+
+
+def _plot_retention(
+    table: pd.DataFrame,
+    *,
+    show_pct: bool,
+    annot: bool | None,
+    title: str | None,
+    xlabel: str,
+    ylabel: str,
+    ax: plt.Axes | None,
+    calendar: bool,
+    **kwargs,
+) -> plt.Axes:
+    """Draw a retention table, one row per cohort and ``column``, as a heatmap.
+
+    With *calendar*, the period labels along the x axis are slanted so they do not run
+    together.
+    """
+    pivot = table.pivot(index=Col.COHORT, columns="column", values="value")
+    pivot = pivot.sort_index()[sorted(pivot.columns)]
+    # Text labels: seaborn reads Period rows through the deprecated PeriodIndex.values,
+    # and prints datetimes to the nanosecond.
+    pivot.index = pivot.index.astype(str)
+
+    if annot is None:
+        annot = pivot.size <= _MAX_ANNOT_CELLS
+
+    fmt = kwargs.pop("fmt", None)
+    if show_pct:
+        cbar_format = mtick.FuncFormatter(lambda y, _: f"{y:.0f}%")
+        default_title = "Cohort Retention Rate (%)"
+        fmt = ".0f" if fmt is None else fmt
+    else:
+        cbar_format = mtick.FuncFormatter(lambda y, _: _compact_count(y))
+        default_title = "Cohort Customer Counts"
+
+    def label(value: float) -> str:
+        if np.isnan(value):
+            return ""
+        return _compact_count(value) if fmt is None else format(value, fmt)
+
+    labels = pivot.map(label) if annot else None
+    widest = labels.map(len).to_numpy().max() if labels is not None else 0
+    # Width of a cell that fits the widest label, in font sizes.
+    cell_ems = _DIGIT_EMS * widest / _LABEL_FILL
+
+    owns_figure = ax is None
+    if ax is None:
+        # A new figure, so a second chart neither draws over the first nor inherits
+        # its aspect and tick labels, and the resizing below touches no figure of the
+        # caller's.
+        _, ax = plt.subplots()
+
+    kwargs.setdefault("cmap", "viridis_r")
+    kwargs.setdefault("square", True)
+    kwargs.setdefault("linewidths", 0.2)
+    kwargs.setdefault("linecolor", "black")
+    kwargs.setdefault("cbar_kws", {"format": cbar_format})
+
+    sns.heatmap(
+        pivot,
+        annot=labels.to_numpy() if labels is not None else False,
+        fmt="",
+        ax=ax,
+        **kwargs,
+    )
+
+    def cell_size() -> tuple[float, float]:
+        """Width and height of one cell, in points."""
+        ax.apply_aspect()
+        box = ax.get_position()
+        fig_width, fig_height = ax.figure.get_size_inches()
+        return (
+            box.width * fig_width * 72 / pivot.shape[1],
+            box.height * fig_height * 72 / pivot.shape[0],
+        )
+
+    def fitting_fontsize() -> float:
+        """Largest font size at which the widest label fits its cell."""
+        cell_width, cell_height = cell_size()
+        return min(cell_width / cell_ems, 0.6 * cell_height)
+
+    default_size = plt.rcParams["font.size"]
+    if owns_figure:
+        # Widen a figure this function made until the cell labels reach the default
+        # font size and, on a calendar, the slanted period labels clear each other.
+        scale = default_size / fitting_fontsize() if ax.texts else 1.0
+        ticks = ax.get_xticklabels()
+        if calendar and len(ticks) == pivot.shape[1]:
+            scale = max(
+                scale, _SLANT_SPACING * ticks[0].get_fontsize() / cell_size()[0]
+            )
+        if scale > 1:
+            fig_width, fig_height = ax.figure.get_size_inches()
+            ax.figure.set_size_inches(fig_width * scale, fig_height)
+
+    annot_kws = kwargs.get("annot_kws") or {}
+    if ax.texts and not {"size", "fontsize"} & annot_kws.keys():
+        fontsize = min(fitting_fontsize(), _MAX_LABEL_SCALE * default_size)
+        for text in ax.texts:
+            text.set_fontsize(fontsize)
+
+    ax.set_yticklabels(ax.get_yticklabels(), rotation=0)
+    if calendar:
+        plt.setp(ax.get_xticklabels(), rotation=30, ha="right", rotation_mode="anchor")
+    ax.set(
+        title=default_title if title is None else title,
+        xlabel=xlabel,
+        ylabel=ylabel,
+    )
+
+    return ax
+
+
+def plot_cohorts(
+    data: IntoFrame,
+    *,
+    cohort_col: str | None = None,
+    x_axis: Literal["cohort_age", "calendar"] = "cohort_age",
+    time_unit: str = "day",
+    show_pct: bool = False,
+    annot: bool | None = None,
+    title: str | None = None,
+    xlabel: str | None = None,
+    ylabel: str = "Cohort",
+    ax: plt.Axes | None = None,
+    **kwargs,
+) -> plt.Axes:
+    """Plot observed cohort retention from summary data as a heatmap.
+
+    Each row is a cohort and each column a cohort age, with cells reporting how many of
+    that cohort were still active. This describes the observed data only; no model is
+    fitted or consulted. The data is the summary consumed by ``BetaGeoModel``,
+    ``ModifiedBetaGeoModel``, ``ParetoNBDModel``, ``BetaGeoBetaBinomModel`` and
+    ``ShiftedBetaGeoModel``. To plot the share of each cohort that purchased in each
+    period, which needs the full transaction log, use :func:`plot_transaction_cohorts`.
+
+    A customer counts as retained at cohort age ``a`` when their last observed activity falls
+    strictly after ``a``. Note what this means for the first column, because it differs by
+    model family. ``ShiftedBetaGeoModel`` records *recency* as the one-indexed period of the
+    last contract renewal, so *recency* is always at least 1 and age 0 is 100% by
+    construction. In RFM data *recency* is elapsed time since the first purchase, which is 0
+    for one-time buyers, so age 0 sits below 100% and reads as the repeat-purchase rate.
+    Percentages are always relative to the full cohort size. Each cohort runs to the
+    shortest *T* among its members, the last age at which all of them were observed.
+
+    Parameters
+    ----------
+    data : DataFrame
+        Any dataframe supported by Narwhals holding *recency* and *T*.
+    cohort_col : str, optional
+        Column holding the cohort label. Defaults to ``"cohort"`` when that column is
+        present. If neither is available the acquisition cohort is derived from *T*, since a
+        larger *T* implies an earlier acquisition. Rows are sorted by label, so use dates or
+        labels that sort in time order, such as ``"2025-01"``, for a chronological chart.
+    x_axis : {"cohort_age", "calendar"}, optional
+        ``'cohort_age'`` indexes columns by periods since the cohort started, giving a
+        rectangular chart. ``'calendar'`` places cohorts on a shared timeline, giving an
+        upper-triangular chart; it needs a cohort column of date or datetime dtype, holding
+        any date inside each cohort's first period, and *time_unit*. Default:
+        ``'cohort_age'``.
+    time_unit : {"day", "week", "month", "quarter", "year"}, optional
+        Calendar period that *recency* and *T* count in, used by ``x_axis='calendar'``.
+        Default: ``"day"``.
+    show_pct : bool, optional
+        Default: *False*. Show retention as a percentage of the cohort's starting size rather
+        than as customer counts. Counts from 10,000 up are shortened, as in 118k or 2.0M.
+    annot : bool, optional
+        Write the value into each cell. Defaults to *True* for small matrices and *False*
+        beyond 200 cells, where the annotations stop being readable.
+    title : str, optional
+        Figure title
+    xlabel : str, optional
+        Figure xlabel. Defaults to ``"Cohort Age"`` or ``"Time Period"`` after *x_axis*.
+    ylabel : str, optional
+        Figure ylabel
+    ax : matplotlib.Axes, optional
+        A matplotlib Axes instance. Creates new axes instance by default.
+    kwargs
+        Passed into the seaborn.heatmap command.
+        Cells are square by default; pass ``square=False`` to fill the axes. *fmt*
+        formats the cell labels, as in ``fmt=".1f"``.
+
+    Returns
+    -------
+    axes : matplotlib.AxesSubplot
+
+    Raises
+    ------
+    ValueError
+        If *data* lacks *recency* or *T*, if *cohort_col* is not a column of *data*, if
+        *x_axis* or *time_unit* is not a recognized option, if ``x_axis='calendar'`` and
+        the cohorts are not dates, or if no cohort has a full period of follow-up.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        from pymc_marketing.clv import plot_cohorts
+
+        plot_cohorts(rfm_data, show_pct=True)
+
+    """
+    if x_axis not in ("cohort_age", "calendar"):
+        raise ValueError("'x_axis' must be one of 'cohort_age' or 'calendar'.")
+    freq = _period_freq(_resolve_time_spec(None, time_unit, None))
+
+    customers = _cohorts_from_summary(data, cohort_col)
+    if x_axis == "calendar":
+        # Only real dates place cohorts on a calendar; text labels are never parsed.
+        if not pd.api.types.is_datetime64_any_dtype(customers[Col.COHORT]):
+            raise ValueError(
+                "x_axis='calendar' needs a cohort column of date or datetime dtype, "
+                f"not {customers[Col.COHORT].dtype}."
+            )
+        # Before grouping, so dates within one period form one cohort.
+        customers[Col.COHORT] = customers[Col.COHORT].dt.to_period(freq)
+    table = _cohort_retention_table(customers, show_pct)
+
+    if x_axis == "calendar":
+        column = (table[Col.COHORT] + table["cohort_age"]).astype(str)
+        default_xlabel = "Time Period"
+    else:
+        column = table["cohort_age"]
+        default_xlabel = "Cohort Age"
+
+    return _plot_retention(
+        table.assign(column=column),
+        show_pct=show_pct,
+        annot=annot,
+        title=title,
+        xlabel=default_xlabel if xlabel is None else xlabel,
+        calendar=x_axis == "calendar",
+        ylabel=ylabel,
+        ax=ax,
+        **kwargs,
+    )
+
+
+def plot_transaction_cohorts(
+    transactions: IntoFrame,
+    customer_id_col: str,
+    datetime_col: str,
+    *,
+    time_unit: str = "day",
+    week_start: str | None = None,
+    x_axis: Literal["calendar", "cohort_age"] = "calendar",
+    show_pct: bool = False,
+    annot: bool | None = None,
+    title: str | None = None,
+    xlabel: str | None = None,
+    ylabel: str = "Cohort",
+    ax: plt.Axes | None = None,
+    **kwargs,
+) -> plt.Axes:
+    """Plot how many of each cohort purchased in each period, from a transaction log.
+
+    A customer's cohort is the period of their first transaction, and they count as
+    active in every period of *time_unit* with at least one transaction. Every customer
+    is active at age 0, and later periods can rise and fall as customers lapse and
+    return, as is usual for non-contractual businesses. Periods run up to the last period
+    of the log, which may be incomplete.
+
+    For the share of each cohort whose last purchase falls after each age, which can only
+    fall with age, summarise the log with :func:`rfm_summary` and pass it to
+    :func:`plot_cohorts`.
+
+    Parameters
+    ----------
+    transactions : DataFrame
+        Any dataframe supported by Narwhals holding *customer_id_col* and *datetime_col*,
+        which must have a datetime or date dtype.
+    customer_id_col : str
+        Column denoting the customer ID.
+    datetime_col : str
+        Column denoting the transaction datetimes.
+    time_unit : {"day", "week", "month", "quarter", "year"}, optional
+        Calendar period that defines cohorts and the steps of the axis. Default: ``"day"``.
+    week_start : str, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``.
+    x_axis : {"calendar", "cohort_age"}, optional
+        ``'calendar'`` places cohorts on a shared timeline, giving the familiar
+        upper-triangular chart. ``'cohort_age'`` indexes columns by periods since the cohort
+        started, giving a rectangular chart. Default: ``'calendar'``.
+    show_pct : bool, optional
+        Default: *False*. Show active customers as a percentage of the cohort's size rather
+        than as customer counts. Counts from 10,000 up are shortened, as in 118k or 2.0M.
+    annot : bool, optional
+        Write the value into each cell. Defaults to *True* for small matrices and *False*
+        beyond 200 cells, where the annotations stop being readable.
+    title : str, optional
+        Figure title
+    xlabel : str, optional
+        Figure xlabel. Defaults to ``"Time Period"`` or ``"Cohort Age"`` after *x_axis*.
+    ylabel : str, optional
+        Figure ylabel
+    ax : matplotlib.Axes, optional
+        A matplotlib Axes instance. Creates new axes instance by default.
+    kwargs
+        Passed into the seaborn.heatmap command. The colour scale tops out at the highest
+        value after age 0, which would otherwise wash out every later period; pass *vmax*
+        to change it.
+        Cells are square by default; pass ``square=False`` to fill the axes. *fmt*
+        formats the cell labels, as in ``fmt=".1f"``.
+
+    Returns
+    -------
+    axes : matplotlib.AxesSubplot
+
+    Raises
+    ------
+    ValueError
+        If *x_axis* or *time_unit* is not a recognized option.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        from pymc_marketing.clv import plot_transaction_cohorts
+
+        plot_transaction_cohorts(transactions, "id", "date", time_unit="month")
+
+    """
+    if x_axis not in ("calendar", "cohort_age"):
+        raise ValueError("'x_axis' must be one of 'calendar' or 'cohort_age'.")
+
+    spec = _resolve_time_spec(None, time_unit, week_start)
+    table = _active_by_period(
+        transactions, customer_id_col, datetime_col, spec, show_pct
+    )
+
+    if x_axis == "calendar":
+        column = table["period"].astype(str)
+        default_xlabel = "Time Period"
+    else:
+        column = table["cohort_age"]
+        default_xlabel = "Cohort Age"
+
+    # Age 0 holds the whole cohort; scaling colours to later ages keeps them apart.
+    vmax = table.loc[table["cohort_age"] > 0, "value"].max()
+    if vmax > 0:
+        kwargs.setdefault("vmax", vmax)
+
+    return _plot_retention(
+        table.assign(column=column),
+        show_pct=show_pct,
+        annot=annot,
+        title=title,
+        xlabel=default_xlabel if xlabel is None else xlabel,
+        calendar=x_axis == "calendar",
+        ylabel=ylabel,
+        ax=ax,
+        **kwargs,
+    )
 
 
 def _create_frequency_recency_meshes(
@@ -365,19 +890,164 @@ def plot_probability_alive_matrix(
     return ax
 
 
+# pandas period alias of each time unit, for the optional date index.
+_PERIOD_ALIASES = {"day": "D", "month": "M", "quarter": "Q", "year": "Y"}
+# pandas names a week by its last day, the day before ``week_start``.
+_WEEK_ENDS = ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")
+
+
+def _period_freq(spec: TimeSpec) -> str:
+    """Pandas period frequency of ``spec.unit``, weeks starting on ``week_start``."""
+    if spec.unit == "week":
+        return f"W-{_WEEK_ENDS[spec.week_start_offset]}"
+    return _PERIOD_ALIASES[spec.unit]
+
+
+def _expected_cumulative_transactions(
+    model: BetaGeoModel | ParetoNBDModel,
+    transactions: IntoFrame,
+    customer_id_col: str,
+    datetime_col: str,
+    t: int,
+    granularity: str | None = None,
+    time_unit: str = "day",
+    week_start: str | None = None,
+    set_index_date: bool = False,
+) -> pd.DataFrame:
+    """
+    Aggregate actual and expected cumulative transactions over time for a fitted ``BetaGeoModel`` or ``ParetoNBDModel``.
+
+    This function follows the formulation on page 8 of [1]_. Specifically, we take only customers who have made their
+    first transaction before the specified number of ``t`` time periods, run ``expected_purchases_new_customer()``
+    for all remaining time periods, then sum across the customer population.
+
+    Adapted from legacy ``lifetimes`` library:
+    https://github.com/CamDavidsonPilon/lifetimes/blob/master/lifetimes/utils.py#L506
+
+    Parameters
+    ----------
+    model:
+        A fitted ``BetaGeoModel`` or ``ParetoNBDModel``.
+    transactions : DataFrame
+        Any dataframe supported by Narwhals, containing *customer_id_col* and
+        *datetime_col*, which must have a datetime or date dtype.
+    customer_id_col : string
+        Column in the *transactions* DataFrame denoting the *customer_id*.
+    datetime_col :  string
+        Column in the *transactions* DataFrame denoting datetimes purchase were made.
+    t: int
+        Number of periods of ``granularity`` since the earliest transaction for which
+        we want to aggregate cumulative transactions.
+    granularity : string, optional
+        Calendar period in which a customer's purchases count as one transaction:
+        ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the period
+        of ``time_unit``.
+    time_unit : {"day", "week", "month", "quarter", "year"}, optional
+        Unit the model was fitted in. Default ``"day"``. It must be the period of
+        ``granularity`` or a whole number of them, as with daily periods and a
+        model in weeks; the result then has one row per ``time_unit``.
+    week_start : string, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``.
+    set_index_date: bool, optional
+        Set to True to return a dataframe with a period index.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Dataframe containing columns for actual and predicted values, one row per
+        ``time_unit``.
+
+    References
+    ----------
+    .. [1] Fader, Peter S., Bruce G.S. Hardie, and Ka Lok Lee (2005),
+    A Note on Implementing the Pareto/NBD Model in MATLAB.
+    http://brucehardie.com/notes/008/
+    """
+    spec = _resolve_time_spec(granularity, time_unit, week_start)
+    period_days = TIME_UNIT_DAYS[spec.unit]
+    step = TIME_UNIT_DAYS[spec.time_unit] / period_days
+    if not step.is_integer():
+        raise ValueError(
+            f"time_unit {time_unit!r} is not a whole number of {spec.unit}s; use the "
+            "unit of the granularity or a multiple of it."
+        )
+    step = int(step)
+
+    frame, _ = _prepare_transactions(
+        transactions, customer_id_col, datetime_col, None, spec
+    )
+    # Two small tables, one row per period: the customers who buy in it, and those
+    # among them who buy for the first time.
+    active = _collect_small(
+        frame.group_by(TempCol.PERIOD).agg(
+            nw.col(customer_id_col).n_unique().alias("n")
+        )
+    )
+    first = _collect_small(
+        frame.group_by(customer_id_col)
+        .agg(nw.col(TempCol.PERIOD).min())
+        .group_by(TempCol.PERIOD)
+        .agg(nw.len().alias("n"))
+    )
+    start = int(first[TempCol.PERIOD].min())
+
+    def per_period(counts: nw.DataFrame) -> np.ndarray:
+        """Return the counts of periods 0 to ``t`` after the log's first purchase."""
+        days = counts[TempCol.PERIOD].to_numpy() - start
+        # Whole periods: starts of n calendar periods are within a few days of n
+        # times the mean period length.
+        index = np.rint(days / period_days).astype(int)
+        result = np.zeros(t + 1)
+        result[index[index <= t]] = counts["n"].to_numpy()[index <= t]
+        return result
+
+    new_customers = per_period(first)
+    repeat_purchases = per_period(active) - new_customers
+
+    # Expected purchases of one new customer after 1 to ``t`` periods, in the
+    # model's unit. The id column only labels the rows.
+    # TODO: This does not currently support a covariate model
+    horizons = np.arange(1, t + 1) / step
+    expected = (
+        model.expected_purchases_new_customer(
+            pd.DataFrame({Col.CUSTOMER_ID: horizons, Col.NEW_CUSTOMER_T: horizons})
+        )
+        .mean(dim=("chain", "draw"))
+        .to_numpy()
+    )
+    # At each period, every earlier cohort adds its size times the expected
+    # purchases of a customer of its age.
+    predicted = np.convolve(new_customers[:t], expected)[:t]
+    actual = np.cumsum(repeat_purchases[:t])
+
+    # One row per time unit: the last period of each.
+    index: pd.Index | range = range(t // step)
+    if set_index_date:
+        index = pd.period_range(
+            pd.Timestamp("1970-01-01") + pd.Timedelta(days=start),
+            periods=t,
+            freq=_period_freq(spec),
+        )[step - 1 :: step]
+    return pd.DataFrame(
+        {"actual": actual[step - 1 :: step], "predicted": predicted[step - 1 :: step]},
+        index=index,
+    )
+
+
 def plot_expected_purchases_over_time(
-    model,
-    purchase_history: pd.DataFrame,
+    model: BetaGeoModel | ParetoNBDModel,
+    purchase_history: IntoFrame,
     customer_id_col: str,
     datetime_col: str,
     t: int,
     plot_cumulative: bool = True,
     t_start_eval: int | None = None,
-    datetime_format: str | None = None,
-    time_unit: str = "D",
-    time_scaler: float | None = 1,
-    sort_purchases: bool | None = True,
-    set_index_date: bool | None = False,
+    *,
+    granularity: str | None = None,
+    time_unit: str = "day",
+    week_start: str | None = None,
+    set_index_date: bool = False,
     title: str | None = None,
     xlabel: str = "Time Periods",
     ylabel: str = "Purchases",
@@ -398,35 +1068,37 @@ def plot_expected_purchases_over_time(
     ----------
     model :
         A fitted ``BetaGeoModel`` or ``ParetoNBDModel``.
-    purchase_history : ~pandas.DataFrame
-        A Pandas DataFrame containing *customer_id_col* and *datetime_col*.
+    purchase_history : DataFrame
+        Any dataframe supported by Narwhals, containing *customer_id_col* and
+        *datetime_col*, which must have a datetime or date dtype.
     customer_id_col : string
         Column in the *purchases* DataFrame denoting the *customer_id*.
     datetime_col :  string
         Column in the *purchases* DataFrame denoting datetimes purchase were made.
     t : int
-        Number of time units since earliest purchase to include in plot.
+        Number of periods of ``granularity`` since the earliest purchase to include
+        in the plot.
     plot_cumulative : bool
         Default: *True*
         Plot cumulative purchases over time. Set to *False* to plot incremental purchases.
     t_start_eval : int, optional
         If testing model on unobserved data, specify number of time units in training data to add an indicator for
         the start of the testing period.
-    datetime_format : string, optional
-        A string that represents the timestamp format. Useful if Pandas doesn't recognize the provided format.
-    time_unit : string, optional
-        Time granularity for study.
-        Default: 'D' for days. Possible values listed here:
-        https://numpy.org/devdocs/reference/arrays.datetime.html#datetime-units
-    time_scaler : int, optional
-        Default: 1. Scales *recency* & *T* to a different time granularity.
-        This is useful for datasets spanning many years, and running predictions in different time scales.
-    sort_purchases : bool, optional
-        Default: *True*
-        If *purchase_history* DataFrame is already sorted in chronological order,
-        set to *False* to improve computational efficiency.
+    granularity : string, optional
+        Calendar period in which a customer's purchases count as one transaction:
+        ``"day"``, ``"week"``, ``"month"``, ``"quarter"`` or ``"year"``. Defaults to the period
+        of ``time_unit``. Use the values the model's data was summarized with in
+        :func:`~pymc_marketing.clv.rfm.rfm_summary`.
+    time_unit : {"day", "week", "month", "quarter", "year"}, optional
+        Unit the model was fitted in. Default ``"day"``. It must be the period of
+        ``granularity`` or a whole number of them; the plot then has one point per
+        ``time_unit``. Daily periods with a model in weeks work; daily periods with
+        a model in months do not, because a month is no whole number of days.
+    week_start : string, optional
+        First day of the week for weekly periods, e.g. ``"sunday"``. Default
+        ``"monday"``. Use the value the model's data was summarized with.
     set_index_date : bool, optional
-        Set to True to return a dataframe with a datetime index.
+        Set to True to plot against calendar periods instead of period numbers.
     title : str, optional
         Figure title
     xlabel : str, optional
@@ -457,10 +1129,9 @@ def plot_expected_purchases_over_time(
         customer_id_col=customer_id_col,
         datetime_col=datetime_col,
         t=t,
-        datetime_format=datetime_format,
+        granularity=granularity,
         time_unit=time_unit,
-        time_scaler=time_scaler,
-        sort_transactions=sort_purchases,
+        week_start=week_start,
         set_index_date=set_index_date,
     )
 

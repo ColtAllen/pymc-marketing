@@ -19,22 +19,21 @@ from pymc_marketing.clv.models import (
     GammaGammaModel,
     GammaGammaModelIndividual,
     ModifiedBetaGeoModel,
+    ParetoGGGModel,
     ParetoNBDModel,
     ShiftedBetaGeoModel,
 )
 from pymc_marketing.clv.plotting import (
+    plot_cohorts,
     plot_customer_exposure,
     plot_expected_purchases_over_time,
     plot_expected_purchases_ppc,
     plot_frequency_recency_matrix,
     plot_probability_alive_matrix,
+    plot_transaction_cohorts,
 )
-from pymc_marketing.clv.utils import (
-    customer_lifetime_value,
-    rfm_segments,
-    rfm_summary,
-    rfm_train_test_split,
-)
+from pymc_marketing.clv.rfm import rfm_segments, rfm_summary, rfm_train_test_split
+from pymc_marketing.clv.utils import customer_lifetime_value
 
 __all__ = (
     "BetaGeoBetaBinomModel",
@@ -42,14 +41,17 @@ __all__ = (
     "GammaGammaModel",
     "GammaGammaModelIndividual",
     "ModifiedBetaGeoModel",
+    "ParetoGGGModel",
     "ParetoNBDModel",
     "ShiftedBetaGeoModel",
     "customer_lifetime_value",
+    "plot_cohorts",
     "plot_customer_exposure",
     "plot_expected_purchases_over_time",
     "plot_expected_purchases_ppc",
     "plot_frequency_recency_matrix",
     "plot_probability_alive_matrix",
+    "plot_transaction_cohorts",
     "rfm_segments",
     "rfm_summary",
     "rfm_train_test_split",
